@@ -154,6 +154,60 @@ define(['N/query', 'N/log', './cbs_constants'], function (query, log, constants)
         return (results.length && results[0].netincome != null) ? Number(results[0].netincome) : 0;
     }
 
+    /**
+     * Individual posting transactions behind one account's balance as of a date —
+     * the data source for the report's drill-down. Capped to the most recent
+     * DETAIL_ROW_LIMIT rows (see cbs_constants.js) since a cumulative-since-inception
+     * balance can be backed by a very long posting history.
+     * Governance: one query.runSuiteQL() call (~10 units), fetched on demand per click.
+     *
+     * @param {number|string} accountId
+     * @param {string} asOfDateStr - 'YYYY-MM-DD', already formatted by the caller
+     *   (typically report.dateStrings[idx] from buildComparativeBalanceSheet, so it
+     *   matches the exact date used to compute the balance being drilled into).
+     * @param {number|string} [subsidiaryId]
+     */
+    function getAccountTransactionDetail(accountId, asOfDateStr, subsidiaryId) {
+        var params = [constants.PRIMARY_ACCOUNTING_BOOK_ID, accountId, asOfDateStr];
+
+        var subsidiaryFilter = '';
+        if (subsidiaryId) {
+            subsidiaryFilter = ' AND tl.subsidiary = ? ';
+            params.push(subsidiaryId);
+        }
+
+        var sql = 'SELECT t.id AS transactionid, t.tranid AS documentnumber, t.trandate AS trandate, ' +
+            't.type AS trantype, BUILTIN.DF(t.type) AS trantypedisplay, BUILTIN.DF(t.entity) AS entityname, ' +
+            'tl.memo AS memo, tal.amount AS amount ' +
+            'FROM transactionAccountingLine tal ' +
+            'JOIN transaction t ON t.id = tal.transaction ' +
+            'JOIN transactionLine tl ON tl.transaction = tal.transaction AND tl.id = tal.transactionline ' +
+            "WHERE tal.posting = 'T' " +
+            '  AND tal.accountingbook = ? ' +
+            '  AND tal.account = ? ' +
+            "  AND t.trandate <= TO_DATE(?, 'YYYY-MM-DD') " +
+            subsidiaryFilter +
+            'ORDER BY t.trandate DESC, t.id DESC ' +
+            'FETCH FIRST ' + constants.DETAIL_ROW_LIMIT + ' ROWS ONLY';
+
+        var results = query.runSuiteQL({ query: sql, params: params }).asMappedResults();
+
+        return results.map(function (row) {
+            var amount = Number(row.amount) || 0;
+            return {
+                transactionId: row.transactionid,
+                documentNumber: row.documentnumber,
+                trandate: row.trandate,
+                tranType: row.trantype,
+                tranTypeDisplay: row.trantypedisplay,
+                entityName: row.entityname,
+                memo: row.memo,
+                debit: amount > 0 ? amount : 0,
+                credit: amount < 0 ? -amount : 0
+            };
+        });
+    }
+
     function depthOf(fullname) {
         return (String(fullname).match(/:/g) || []).length;
     }
@@ -196,13 +250,15 @@ define(['N/query', 'N/log', './cbs_constants'], function (query, log, constants)
                     type: 'account',
                     label: acctMeta[id].number ? (acctMeta[id].number + ' ' + acctMeta[id].name) : acctMeta[id].name,
                     indent: 2 + depthOf(acctMeta[id].name),
-                    values: values
+                    values: values,
+                    groupId: section.key,
+                    acctId: id
                 });
             });
 
             if (!acctRows.length) return null;
 
-            rows.push({ type: 'group', label: section.label, indent: 1, values: [] });
+            rows.push({ type: 'group', label: section.label, indent: 1, values: [], groupId: section.key });
             acctRows.forEach(function (r) { rows.push(r); });
 
             var subtotal = columnsData.map(function (col, idx) {
@@ -251,6 +307,7 @@ define(['N/query', 'N/log', './cbs_constants'], function (query, log, constants)
 
         return {
             dates: dateList,
+            dateStrings: dateList.map(toSqlDate),
             rows: rows,
             totalAssets: totalAssets,
             totalLiabAndEquity: totalLiabAndEquity,
@@ -262,6 +319,7 @@ define(['N/query', 'N/log', './cbs_constants'], function (query, log, constants)
         buildComparativeBalanceSheet: buildComparativeBalanceSheet,
         getAccountBalancesAsOf: getAccountBalancesAsOf,
         getNetIncomeAsOf: getNetIncomeAsOf,
-        getFiscalYearStart: getFiscalYearStart
+        getFiscalYearStart: getFiscalYearStart,
+        getAccountTransactionDetail: getAccountTransactionDetail
     };
 });

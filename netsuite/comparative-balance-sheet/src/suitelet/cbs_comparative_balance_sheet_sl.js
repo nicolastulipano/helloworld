@@ -14,26 +14,46 @@ define([
     'N/ui/serverWidget',
     'N/format',
     'N/runtime',
+    'N/search',
     'N/log',
     '../lib/cbs_constants',
     '../lib/cbs_data',
-    '../lib/cbs_render'
-], function (serverWidget, format, runtime, log, constants, bsData, bsRender) {
+    '../lib/cbs_render',
+    '../lib/cbs_links'
+], function (serverWidget, format, runtime, search, log, constants, bsData, bsRender, bsLinks) {
 
     var F = constants.FIELDS;
 
     function onRequest(context) {
-        try {
-            var params = context.request.parameters;
+        var params = context.request.parameters;
+        var action = params[F.ACTION];
 
-            if (params[F.ACTION] === 'csv') {
+        try {
+            if (action === 'csv') {
                 serveCsv(params);
+                return;
+            }
+            if (action === 'detail') {
+                serveDetail(params);
                 return;
             }
 
             renderForm(context, params);
         } catch (e) {
             log.error({ title: 'CBS Suitelet error', details: e });
+
+            if (action === 'detail') {
+                context.response.write({
+                    output: '<div class="cbs-warn">Error loading transaction detail: ' +
+                        bsRender.escapeHtml(e.message || e.toString()) + '</div>'
+                });
+                return;
+            }
+            if (action === 'csv') {
+                context.response.write({ output: 'Error generating CSV: ' + (e.message || e.toString()) });
+                return;
+            }
+
             var errorForm = serverWidget.createForm({ title: 'Comparative Balance Sheet - Error' });
             var errorFld = errorForm.addField({
                 id: 'custpage_cbs_error',
@@ -58,6 +78,54 @@ define([
                 value: 'attachment; filename="balance-sheet-comparative.csv"'
             });
             context.response.write({ output: csv });
+        }
+
+        /**
+         * AJAX fragment endpoint backing the report's drill-down: given an account
+         * and a date (already 'YYYY-MM-DD', from report.dateStrings on the client
+         * side), returns just the detail table HTML — not a full page — so the
+         * client can inject it inline under the clicked row.
+         */
+        function serveDetail(detailParams) {
+            var accountId = detailParams[F.DETAIL_ACCOUNT];
+            var dateStr = detailParams[F.DETAIL_DATE];
+            var subsidiaryId = detailParams[F.SUBSIDIARY] || null;
+
+            if (!accountId || !dateStr) {
+                context.response.write({ output: '<div class="cbs-warn">Missing account or date.</div>' });
+                return;
+            }
+
+            var detailRows = bsData.getAccountTransactionDetail(accountId, dateStr, subsidiaryId);
+            detailRows.forEach(function (r) {
+                r.url = bsLinks.buildTransactionUrl(r.tranType, r.transactionId);
+            });
+
+            var dateParts = dateStr.split('-');
+            var asOfDate = new Date(Number(dateParts[0]), Number(dateParts[1]) - 1, Number(dateParts[2]));
+            var html = bsRender.buildTransactionDetailHtml(detailRows, {
+                accountLabel: lookupAccountLabel(accountId),
+                dateLabel: format.format({ value: asOfDate, type: format.Type.DATE }),
+                rowLimit: constants.DETAIL_ROW_LIMIT
+            });
+            context.response.write({ output: html });
+        }
+    }
+
+    /**
+     * Governance: search.lookupFields() (~1 unit), called once per drill-down click.
+     */
+    function lookupAccountLabel(accountId) {
+        try {
+            var fields = search.lookupFields({
+                type: 'account',
+                id: accountId,
+                columns: ['acctnumber', 'displaynamewithhierarchy']
+            });
+            var name = fields.displaynamewithhierarchy || '';
+            return fields.acctnumber ? (fields.acctnumber + ' ' + name) : name;
+        } catch (e) {
+            return 'Account #' + accountId;
         }
     }
 
@@ -93,7 +161,8 @@ define([
         var showVariance = params[F.SHOW_VARIANCE] !== 'F';
 
         var report = bsData.buildComparativeBalanceSheet(dates, subsidiaryId, includeZero);
-        var tableHtml = bsRender.buildBalanceSheetHtml(report, showVariance);
+        var fieldIds = { action: F.ACTION, detailAccount: F.DETAIL_ACCOUNT, detailDate: F.DETAIL_DATE };
+        var tableHtml = bsRender.buildBalanceSheetHtml(report, showVariance, fieldIds);
         var exportLink = '<p><a href="' + buildExportUrl(params) + '">Export to CSV</a></p>';
 
         return exportLink + tableHtml;
