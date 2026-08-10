@@ -28,6 +28,18 @@ define(['N/query', 'N/log', './cbs_constants'], function (query, log, constants)
     }
 
     /**
+     * N/query.runSuiteQL() bind params do not accept native JS Date objects
+     * (attempting to do so fails at runtime with "invalid type argument").
+     * Dates must be bound as strings and compared via TO_DATE(?, 'YYYY-MM-DD')
+     * in the SQL text. Built from local getFullYear/Month/Date (not
+     * toISOString, which is UTC-based and can shift the date by a day).
+     */
+    function toSqlDate(date) {
+        var pad = function (n) { return n < 10 ? '0' + n : String(n); };
+        return date.getFullYear() + '-' + pad(date.getMonth() + 1) + '-' + pad(date.getDate());
+    }
+
+    /**
      * Finds the fiscal year start date for the fiscal year containing asOfDate by
      * walking the accountingperiod hierarchy (period -> parent fiscal year period).
      * Falls back to calendar-year Jan 1 if no matching period is configured — this
@@ -39,10 +51,11 @@ define(['N/query', 'N/log', './cbs_constants'], function (query, log, constants)
             'FROM accountingPeriod p',
             'JOIN accountingPeriod yr ON yr.id = p.parent',
             "WHERE p.isyear = 'F' AND p.isquarter = 'F'",
-            '  AND p.startdate <= ? AND p.enddate >= ?'
+            "  AND p.startdate <= TO_DATE(?, 'YYYY-MM-DD') AND p.enddate >= TO_DATE(?, 'YYYY-MM-DD')"
         ].join(' ');
 
-        var results = query.runSuiteQL({ query: sql, params: [asOfDate, asOfDate] }).asMappedResults();
+        var asOfDateStr = toSqlDate(asOfDate);
+        var results = query.runSuiteQL({ query: sql, params: [asOfDateStr, asOfDateStr] }).asMappedResults();
 
         if (results.length && results[0].yearstart) {
             return new Date(results[0].yearstart);
@@ -65,7 +78,7 @@ define(['N/query', 'N/log', './cbs_constants'], function (query, log, constants)
         var assetPh = placeholders(assetTypes.length);
         var allPh = placeholders(BS_TYPES.length);
 
-        var params = [].concat(assetTypes, BS_TYPES, [constants.PRIMARY_ACCOUNTING_BOOK_ID, asOfDate]);
+        var params = [].concat(assetTypes, BS_TYPES, [constants.PRIMARY_ACCOUNTING_BOOK_ID, toSqlDate(asOfDate)]);
 
         var subsidiaryFilter = '';
         if (subsidiaryId) {
@@ -83,7 +96,7 @@ define(['N/query', 'N/log', './cbs_constants'], function (query, log, constants)
             "WHERE tal.posting = 'T' " +
             '  AND a.accttype IN (' + allPh + ') ' +
             '  AND tal.accountingbook = ? ' +
-            '  AND t.trandate <= ? ' +
+            "  AND t.trandate <= TO_DATE(?, 'YYYY-MM-DD') " +
             subsidiaryFilter +
             'GROUP BY a.id, a.acctnumber, a.fullname, a.accttype, a.parent';
 
@@ -114,7 +127,11 @@ define(['N/query', 'N/log', './cbs_constants'], function (query, log, constants)
         var isTypes = constants.ACCOUNT_TYPES.INCOME_STATEMENT;
         var ph = placeholders(isTypes.length);
 
-        var params = [].concat(isTypes, [constants.PRIMARY_ACCOUNTING_BOOK_ID, fiscalYearStart, asOfDate]);
+        var params = [].concat(isTypes, [
+            constants.PRIMARY_ACCOUNTING_BOOK_ID,
+            toSqlDate(fiscalYearStart),
+            toSqlDate(asOfDate)
+        ]);
 
         var subsidiaryFilter = '';
         if (subsidiaryId) {
@@ -130,7 +147,7 @@ define(['N/query', 'N/log', './cbs_constants'], function (query, log, constants)
             "WHERE tal.posting = 'T' " +
             '  AND a.accttype IN (' + ph + ') ' +
             '  AND tal.accountingbook = ? ' +
-            '  AND t.trandate BETWEEN ? AND ? ' +
+            "  AND t.trandate BETWEEN TO_DATE(?, 'YYYY-MM-DD') AND TO_DATE(?, 'YYYY-MM-DD') " +
             subsidiaryFilter;
 
         var results = query.runSuiteQL({ query: sql, params: params }).asMappedResults();
